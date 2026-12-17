@@ -1,0 +1,53 @@
+name: grok v55 Telegram tarama
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grok-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Kodu al
+        uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Bağımlılıklar
+        run: pip install -r requirements.txt
+
+      - name: Önceki durumu geri yükle (tekrar gönderimi önleme)
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: grok-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            grok-state-
+
+      - name: Tara ve Telegram'a gönder
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EXCHANGE: binance
+          TOP_N: '200'
+        run: python scanner.py --once
+
+      - name: Durumu kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: grok-state-${{ github.run_id }}-${{ github.run_attempt }}
