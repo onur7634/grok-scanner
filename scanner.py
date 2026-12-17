@@ -241,6 +241,68 @@ SAMPLE = dict(time=int(dt.datetime(2026, 12, 17, 20, 0, tzinfo=TRT).timestamp() 
               rule_count=4, trend4h=1, trend1h=1)
 
 
+def format_caption(sig, sym_info):
+    """Görsel kartın altına yazılan kısa Türkçe açıklama (Telegram sınırı 1024 karakter)."""
+    long_ = sig["side"] == "LONG"
+    head = "🟢 grok ALIŞ (LONG)" if long_ else "🔴 grok SATIŞ (SHORT)"
+    e = sig["entry"]
+    pct = lambda x: (x / e - 1) * 100
+    open_t = sig["time"]
+    lines = [
+        f"{head} · {sym_info['base']}/USDT",
+        f"{EX_LABEL.get(EXCHANGE, EXCHANGE)} · 15 dk · {trt(open_t).strftime('%d.%m.%Y %H:%M')} TSİ (kapanış {trt(open_t + M15).strftime('%H:%M')} TSİ)",
+        f"Giriş: {fmt_price(e)}",
+        f"Stop: {fmt_price(sig['sl'])} ({fmt_pct(pct(sig['sl']))})",
+        f"TP1: {fmt_price(sig['tp1'])} ({fmt_pct(pct(sig['tp1']))}) · TP2: {fmt_price(sig['tp2'])} ({fmt_pct(pct(sig['tp2']))}) · TP3: {fmt_price(sig['tp3'])} ({fmt_pct(pct(sig['tp3']))})",
+        f"Grafik: {chart_link(sym_info)}",
+    ]
+    return "\n".join(lines)[:1024]
+
+
+def build_card(sig, sym_info, klines=None, n_bars=32):
+    """Sinyal kartını PNG baytı olarak üretir. Hata olursa None döner (metin mesaja düşülür)."""
+    try:
+        from card_renderer import render_card_bytes
+        want = int(sig["time"])
+        if klines:
+            candles = [r for r in klines if int(r[0]) <= want][-n_bars:]
+        else:
+            from card_renderer import fetch_candles_until
+            candles = fetch_candles_until(sym_info["symbol"], want, n_bars, EXCHANGE)
+        if len(candles) < 2:
+            return None
+        return render_card_bytes(sig, sym_info, candles, EXCHANGE)
+    except Exception as e:
+        print(f"UYARI: sinyal kartı üretilemedi ({type(e).__name__}), metin mesaj gönderilecek.", file=sys.stderr)
+        return None
+
+
+def send_telegram_photo(png_bytes, caption):
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not tok:
+        print("HATA: TELEGRAM_BOT_TOKEN tanımlı değil, görsel gönderilmedi.", file=sys.stderr)
+        return False
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{tok}/sendPhoto",
+                          data=dict(chat_id=CHAT_ID, caption=caption),
+                          files={"photo": ("grok_sinyal.png", png_bytes, "image/png")}, timeout=40)
+        ok = r.status_code == 200 and r.json().get("ok")
+        if not ok:
+            print(f"UYARI: Telegram görsel gönderimi başarısız (HTTP {r.status_code}), metin mesaj denenecek.", file=sys.stderr)
+        return bool(ok)
+    except Exception as e:
+        print(f"UYARI: Telegram görsel gönderimi başarısız ({type(e).__name__}), metin mesaj denenecek.", file=sys.stderr)
+        return False
+
+
+def send_signal(sig, sym_info, klines=None):
+    """Önce görsel kartı (sendPhoto) dener; kart üretilemez ya da yüklenemezse eski metin mesajı gönderir."""
+    png = build_card(sig, sym_info, klines)
+    if png and send_telegram_photo(png, format_caption(sig, sym_info)):
+        return True
+    return send_telegram(format_message(sig, sym_info))
+
+
 # ------------------------------------------------------------------ durum (tekrar gönderimi önleme)
 def load_state():
     try:
@@ -290,7 +352,8 @@ def scan_one(sym_info, now_ms, last_closed_open):
     last_open = int(kl[-1][0])
     # verisi güncel değilse (son kapanmış mum eksikse) eski sinyal göndermemek için atla
     stale = last_open < last_closed_open - (RECENT_BARS - 1) * M15
-    return dict(sym=sym_info, error=None, recent=res["recent"], stale=stale, last_open=last_open, n=len(kl))
+    return dict(sym=sym_info, error=None, recent=res["recent"], stale=stale, last_open=last_open, n=len(kl),
+                kl=kl if res["recent"] else None)
 
 
 def run(dry=False):
@@ -316,16 +379,18 @@ def run(dry=False):
         if r.get("error") or r.get("stale"):
             continue
         for sig in r["recent"]:
-            found.append((r["sym"], sig))
+            found.append((r["sym"], sig, r.get("kl")))
     found.sort(key=lambda x: (x[1]["time"], x[0]["symbol"]))
+    kl_by_key = {}
 
     st = load_state()
     new = []
-    for sym, sig in found:
+    for sym, sig, kl in found:
         key = f"{EXCHANGE}:{sym['symbol']}|{sig['time']}|{sig['side']}"
         if key in st["sent"]:
             continue
         new.append((key, sym, sig))
+        kl_by_key[key] = kl
 
     print(f"grok v55 tarama · {EX_LABEL.get(EXCHANGE, EXCHANGE)} · {trt(now_ms).strftime('%d.%m.%Y %H:%M:%S')} TSİ")
     print(f"Son kapanmış 15 dk mum: {trt(last_closed_open).strftime('%d.%m %H:%M')} TSİ · kontrol edilen mumlar: son {RECENT_BARS} kapanmış mum")
@@ -336,7 +401,7 @@ def run(dry=False):
     if errors:
         print("Hatalı semboller: " + ", ".join(f"{s} ({e})" for s, e in errors[:20]))
     print(f"Son {RECENT_BARS} mumda bulunan sinyal: {len(found)} · daha önce gönderilmemiş: {len(new)}")
-    for sym, sig in found:
+    for sym, sig, _kl in found:
         key = f"{EXCHANGE}:{sym['symbol']}|{sig['time']}|{sig['side']}"
         durum = "yeni" if any(k == key for k, _, _ in new) else "daha önce gönderildi"
         print(f"  - {sym['symbol']} {sig['side']} {trt(sig['time']).strftime('%d.%m %H:%M')} TSİ puan {sig['score']} ({durum})")
@@ -346,8 +411,15 @@ def run(dry=False):
         msg = format_message(sig, sym)
         if dry:
             print("\n----- (kuru çalışma, gönderilmedi) -----\n" + msg)
+            png = build_card(sig, sym, kl_by_key.get(key))
+            if png:
+                os.makedirs(os.path.join(HERE, "dry_cards"), exist_ok=True)
+                cp = os.path.join(HERE, "dry_cards", f"{sym['symbol']}_{sig['side']}_{sig['time']}.png")
+                with open(cp, "wb") as f:
+                    f.write(png)
+                print("[kuru çalışma] kart kaydedildi: " + cp + "\n[açıklama]\n" + format_caption(sig, sym))
             continue
-        if send_telegram(msg):
+        if send_signal(sig, sym, kl_by_key.get(key)):
             st["sent"][key] = int(now_ms)
             sent_ok += 1
     if not dry:

@@ -4,3 +4,6 @@ state.json
 state.json.tmp
 ei.json
 .env
+samples/
+dry_cards/
+designs_20/
