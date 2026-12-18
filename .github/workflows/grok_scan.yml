@@ -44,6 +44,9 @@ jobs:
           EXCHANGE: binance
           TOP_N: '200'
           MIN_SCORE: '80'
+          MIN_VOL_MULT: '1.5'
+          MIN_ATR_PCT: '0.6'
+          LIVE_GUARD: '1'
         run: python scanner.py --once
 
       - name: Durumu kaydet

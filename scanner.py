@@ -14,6 +14,10 @@ Ortam değişkenleri:
   TELEGRAM_BOT_TOKEN      (yalnızca ortamdan okunur, asla yazdırılmaz)
   TELEGRAM_CHAT_ID        (varsayılan 791896536)
   STATE_FILE=state.json
+  MIN_SCORE=80            (bu puanın altındaki sinyaller gönderilmez)
+  MIN_VOL_MULT=1.5        (sinyal mumu hacmi >= 1.5 x son 20 mum hacim ortalaması, sinyal mumu dahil)
+  MIN_ATR_PCT=0.6         (sinyal ATR / giriş fiyatı x 100 >= %0.6)
+  LIVE_GUARD=1            (göndermeden hemen önce: sinyalden sonra STOP veya TP1 vurulduysa gönderilmez)
 """
 import argparse
 import datetime as dt
@@ -24,6 +28,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import numpy as np
 import requests
 
 from grok_engine import analyze_symbol, M15, RULE_NAMES
@@ -37,6 +42,10 @@ STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "state.json"))
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "791896536")
 WORKERS = int(os.environ.get("WORKERS", "24"))
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "80"))  # bu puanın altındaki sinyaller Telegram'a gönderilmez
+MIN_VOL_MULT = float(os.environ.get("MIN_VOL_MULT", "1.5"))  # sinyal mumu hacmi / 20 mum ort. (sinyal mumu dahil)
+MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.6"))  # ATR / giriş * 100
+LIVE_GUARD = os.environ.get("LIVE_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+VOL_LEN = 20
 BARS = 1500
 
 BINANCE = "https://data-api.binance.vision"
@@ -192,6 +201,122 @@ def server_now_ms():
         return int(time.time() * 1000)
 
 
+# ------------------------------------------------------------------ kalite filtreleri
+def _num_tr(x, d=2):
+    return f"{x:.{d}f}".replace(".", ",")
+
+
+def signal_index(kl, sig):
+    """Sinyal mumunun kapanmış mum listesindeki indeksini döner (zamana göre doğrulanır)."""
+    if not kl:
+        return None
+    i = sig.get("index")
+    want = int(sig["time"])
+    if isinstance(i, int) and 0 <= i < len(kl) and int(kl[i][0]) == want:
+        return i
+    for j in range(len(kl) - 1, -1, -1):
+        if int(kl[j][0]) == want:
+            return j
+    return None
+
+
+def signal_vol_ratio(kl, sig):
+    """Backtest ile aynı tanım: v[i] / mean(v[i-19:i+1]) (sinyal mumu dahil 20 mum ortalaması)."""
+    i = signal_index(kl, sig)
+    if i is None or i < VOL_LEN - 1:
+        return None
+    v = np.array([float(r[5]) for r in kl[i - VOL_LEN + 1:i + 1]])
+    avg = float(np.mean(v))
+    if not avg > 0:
+        return None
+    return float(kl[i][5]) / avg
+
+
+def signal_atr_pct(sig):
+    try:
+        return float(sig["atr"]) / float(sig["entry"]) * 100
+    except Exception:
+        return None
+
+
+def quality_reasons(sig, kl):
+    """Sinyalin uymadığı kalite kurallarının nedenlerini döner (boş liste = geçer)."""
+    reasons = []
+    if sig["score"] < MIN_SCORE:
+        reasons.append(f"puan < {MIN_SCORE} (puan {sig['score']})")
+    vr = signal_vol_ratio(kl, sig)
+    sig["_vol_ratio"] = vr
+    if vr is None:
+        reasons.append(f"hacim < {MIN_VOL_MULT}x (hacim oranı hesaplanamadı)")
+    elif vr < MIN_VOL_MULT:
+        reasons.append(f"hacim < {MIN_VOL_MULT}x (hacim {_num_tr(vr, 3)}x)")
+    ap = signal_atr_pct(sig)
+    sig["_atr_pct"] = ap
+    if ap is None:
+        reasons.append(f"ATR < %{MIN_ATR_PCT} (ATR hesaplanamadı)")
+    elif ap < MIN_ATR_PCT:
+        reasons.append(f"ATR < %{MIN_ATR_PCT} (ATR %{_num_tr(ap, 3)})")
+    return reasons
+
+
+# ------------------------------------------------------------------ canlı fiyat ve tazelik koruması
+def recent_klines_with_open(sym, start_open_ms, now_ms):
+    """start_open_ms'ten itibaren 15dk mumlar; ŞU AN AÇIK (kapanmamış) mum dahil.
+    Binance biçimi: [open_time, open, high, low, close, volume, close_time]."""
+    if EXCHANGE == "mexc":
+        d = get_json(f"{MEXC}/kline/{sym}", dict(interval="Min15", start=start_open_ms // 1000, end=now_ms // 1000 + 60))
+        dd = d.get("data") or {}
+        rows = []
+        for j, t in enumerate(dd.get("time") or []):
+            ot = int(t) * 1000
+            rows.append([ot, dd["open"][j], dd["high"][j], dd["low"][j], dd["close"][j], dd["vol"][j], ot + M15 - 1])
+        rows.sort(key=lambda r: r[0])
+        return [r for r in rows if r[0] >= start_open_ms]
+    k = get_json(f"{BINANCE}/api/v3/klines", dict(symbol=sym, interval="15m", startTime=int(start_open_ms), limit=100))
+    return [r for r in k if int(r[0]) >= start_open_ms]
+
+
+def live_check(sym_info, sig, now_ms=None):
+    """Sinyal mumundan SONRAKİ mumlara (açık mum dahil) bakar.
+    Döner: dict(ok, reason, live_price, diff_pct, delay_min, error)."""
+    if now_ms is None:
+        now_ms = server_now_ms()
+    close_t = int(sig["time"]) + M15
+    delay_min = max(0, int((now_ms - close_t) // 60000))
+    out = dict(ok=True, reason=None, live_price=None, diff_pct=None, delay_min=delay_min, error=None)
+    try:
+        rows = recent_klines_with_open(sym_info["symbol"], int(sig["time"]), now_ms)
+        if not rows:
+            raise RuntimeError("boş veri")
+    except Exception as e:
+        out["error"] = type(e).__name__
+        if LIVE_GUARD:
+            out.update(ok=False, reason=f"canlı koruma: güncel veri alınamadı ({type(e).__name__}), gönderilmedi")
+        return out
+    post = [r for r in rows if int(r[0]) > int(sig["time"])]
+    live = float(rows[-1][4])
+    out["live_price"] = live
+    out["diff_pct"] = (live / float(sig["entry"]) - 1) * 100
+    if not LIVE_GUARD:
+        return out
+    long_ = sig["side"] == "LONG"
+    sl, tp1 = float(sig["sl"]), float(sig["tp1"])
+    hit_sl = any((float(r[3]) <= sl) if long_ else (float(r[2]) >= sl) for r in post)
+    hit_tp = any((float(r[2]) >= tp1) if long_ else (float(r[3]) <= tp1) for r in post)
+    if hit_sl:
+        out.update(ok=False, reason="canlı koruma: STOP zaten vuruldu")
+    elif hit_tp:
+        out.update(ok=False, reason="canlı koruma: TP1 zaten vuruldu")
+    return out
+
+
+def live_line(live):
+    if not live or live.get("live_price") is None:
+        return None
+    return (f"Güncel fiyat: {fmt_price(live['live_price'])} ({fmt_pct(live['diff_pct'])})"
+            f" · Kapanıştan beri: {live['delay_min']} dk")
+
+
 # ------------------------------------------------------------------ mesaj
 EX_LABEL = {"binance": "Binance", "mexc": "MEXC Vadeli"}
 
@@ -202,7 +327,7 @@ def chart_link(sym_info):
     return f"https://www.tradingview.com/chart/?symbol=BINANCE%3A{sym_info['symbol']}"
 
 
-def format_message(sig, sym_info):
+def format_message(sig, sym_info, live=None):
     long_ = sig["side"] == "LONG"
     head = "🟢 grok ALIŞ (LONG)" if long_ else "🔴 grok SATIŞ (SHORT)"
     name = sym_info["base"] + "/USDT"
@@ -221,6 +346,11 @@ def format_message(sig, sym_info):
         f"TP1: {fmt_price(sig['tp1'])} ({fmt_pct(pct(sig['tp1']))})",
         f"TP2: {fmt_price(sig['tp2'])} ({fmt_pct(pct(sig['tp2']))})",
         f"TP3: {fmt_price(sig['tp3'])} ({fmt_pct(pct(sig['tp3']))})",
+    ]
+    ll = live_line(live)
+    if ll:
+        lines.append(ll)
+    lines += [
         "",
         f"Sinyal puanı: {sig['score']}/100 · Kural: {sig['rule_count']}/5",
     ]
@@ -242,7 +372,7 @@ SAMPLE = dict(time=int(dt.datetime(2026, 12, 17, 20, 0, tzinfo=TRT).timestamp() 
               rule_count=4, trend4h=1, trend1h=1)
 
 
-def format_caption(sig, sym_info):
+def format_caption(sig, sym_info, live=None):
     """Görsel kartın altına yazılan kısa Türkçe açıklama (Telegram sınırı 1024 karakter)."""
     long_ = sig["side"] == "LONG"
     head = "🟢 grok ALIŞ (LONG)" if long_ else "🔴 grok SATIŞ (SHORT)"
@@ -255,6 +385,11 @@ def format_caption(sig, sym_info):
         f"Giriş: {fmt_price(e)}",
         f"Stop: {fmt_price(sig['sl'])} ({fmt_pct(pct(sig['sl']))})",
         f"TP1: {fmt_price(sig['tp1'])} ({fmt_pct(pct(sig['tp1']))}) · TP2: {fmt_price(sig['tp2'])} ({fmt_pct(pct(sig['tp2']))}) · TP3: {fmt_price(sig['tp3'])} ({fmt_pct(pct(sig['tp3']))})",
+    ]
+    ll = live_line(live)
+    if ll:
+        lines.append(ll)
+    lines += [
         f"Grafik: {chart_link(sym_info)}",
     ]
     return "\n".join(lines)[:1024]
@@ -296,12 +431,12 @@ def send_telegram_photo(png_bytes, caption):
         return False
 
 
-def send_signal(sig, sym_info, klines=None):
+def send_signal(sig, sym_info, klines=None, live=None):
     """Önce görsel kartı (sendPhoto) dener; kart üretilemez ya da yüklenemezse eski metin mesajı gönderir."""
     png = build_card(sig, sym_info, klines)
-    if png and send_telegram_photo(png, format_caption(sig, sym_info)):
+    if png and send_telegram_photo(png, format_caption(sig, sym_info, live)):
         return True
-    return send_telegram(format_message(sig, sym_info))
+    return send_telegram(format_message(sig, sym_info, live))
 
 
 # ------------------------------------------------------------------ durum (tekrar gönderimi önleme)
@@ -405,19 +540,54 @@ def run(dry=False):
     for sym, sig, _kl in found:
         key = f"{EXCHANGE}:{sym['symbol']}|{sig['time']}|{sig['side']}"
         durum = "yeni" if any(k == key for k, _, _ in new) else "daha önce gönderildi"
-        if sig["score"] < MIN_SCORE:
-            durum = f"min puan filtresi (<{MIN_SCORE}), gönderilmez"
+        if quality_reasons(dict(sig), kl):
+            durum = "kalite filtresi, gönderilmez"
         print(f"  - {sym['symbol']} {sig['side']} {trt(sig['time']).strftime('%d.%m %H:%M')} TSİ puan {sig['score']} ({durum})")
 
-    low = [x for x in new if x[2]["score"] < MIN_SCORE]
-    new = [x for x in new if x[2]["score"] >= MIN_SCORE]
-    for _k, sym, sig in low:
-        print(f"  atlandı: {sym['symbol']} {sig['side']} puan {sig['score']} · min puan filtresi (<{MIN_SCORE})")
-    print(f"Min puan filtresi: {MIN_SCORE} ve üzeri · filtre nedeniyle atlanan: {len(low)} · gönderilecek: {len(new)}")
+    # --- kalite filtreleri: puan >= MIN_SCORE, hacim >= MIN_VOL_MULT x, ATR >= %MIN_ATR_PCT
+    passed, skipped = [], {"puan": 0, "hacim": 0, "atr": 0}
+    for key, sym, sig in new:
+        reasons = quality_reasons(sig, kl_by_key.get(key))
+        if reasons:
+            if any(r.startswith("puan") for r in reasons):
+                skipped["puan"] += 1
+            if any(r.startswith("hacim") for r in reasons):
+                skipped["hacim"] += 1
+            if any(r.startswith("ATR") for r in reasons):
+                skipped["atr"] += 1
+            print(f"  atlandı: {sym['symbol']} {sig['side']} · " + " · ".join(reasons))
+        else:
+            passed.append((key, sym, sig))
+    print(f"Kalite filtreleri: puan >= {MIN_SCORE} · hacim >= {MIN_VOL_MULT}x (20 mum ort.) · ATR >= %{MIN_ATR_PCT}")
+    print(f"  yeni sinyal: {len(new)} · puan nedeniyle atlanan: {skipped['puan']} · hacim nedeniyle atlanan: {skipped['hacim']}"
+          f" · ATR nedeniyle atlanan: {skipped['atr']} · kaliteyi geçen: {len(passed)}")
+
+    # --- canlı fiyat ve tazelik koruması: göndermeden hemen önce
+    live_by_key = {}
+    guarded = []
+    live_skip = {"stop": 0, "tp1": 0, "veri": 0}
+    for key, sym, sig in passed:
+        lv = live_check(sym, sig)
+        live_by_key[key] = lv
+        lp = fmt_price(lv["live_price"]) if lv["live_price"] is not None else "-"
+        if not lv["ok"]:
+            if "STOP" in lv["reason"]:
+                live_skip["stop"] += 1
+            elif "TP1" in lv["reason"]:
+                live_skip["tp1"] += 1
+            else:
+                live_skip["veri"] += 1
+            print(f"  atlandı: {sym['symbol']} {sig['side']} · {lv['reason']} · güncel fiyat {lp} · kapanıştan beri {lv['delay_min']} dk")
+            continue
+        guarded.append((key, sym, sig))
+    print(f"Canlı koruma: {'açık' if LIVE_GUARD else 'kapalı'} · STOP vurulmuş: {live_skip['stop']} · TP1 vurulmuş: {live_skip['tp1']}"
+          f" · veri alınamayan: {live_skip['veri']} · gönderilecek: {len(guarded)}")
+    new = guarded
 
     sent_ok = 0
     for key, sym, sig in new:
-        msg = format_message(sig, sym)
+        lv = live_by_key.get(key)
+        msg = format_message(sig, sym, lv)
         if dry:
             print("\n----- (kuru çalışma, gönderilmedi) -----\n" + msg)
             png = build_card(sig, sym, kl_by_key.get(key))
@@ -426,9 +596,9 @@ def run(dry=False):
                 cp = os.path.join(HERE, "dry_cards", f"{sym['symbol']}_{sig['side']}_{sig['time']}.png")
                 with open(cp, "wb") as f:
                     f.write(png)
-                print("[kuru çalışma] kart kaydedildi: " + cp + "\n[açıklama]\n" + format_caption(sig, sym))
+                print("[kuru çalışma] kart kaydedildi: " + cp + "\n[açıklama]\n" + format_caption(sig, sym, lv))
             continue
-        if send_signal(sig, sym, kl_by_key.get(key)):
+        if send_signal(sig, sym, kl_by_key.get(key), lv):
             st["sent"][key] = int(now_ms)
             sent_ok += 1
     if not dry:
