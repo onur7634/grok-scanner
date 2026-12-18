@@ -54,6 +54,7 @@ MEXC = "https://contract.mexc.com/api/v1/contract"
 STABLES = {"USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDP", "USDE", "USD1", "EUR", "EURI", "AEUR", "PYUSD",
            "RLUSD", "XUSD", "BFUSD", "UST", "USTC", "PAX", "SUSD", "FRAX", "LUSD", "GBP", "TRY", "BRL", "USDS"}
 LEV_SUFFIX = ("UP", "DOWN", "BULL", "BEAR")
+LAST_FILTER = {}
 
 S = requests.Session()
 S.headers.update({"User-Agent": "grok-telegram-scanner/1.0"})
@@ -135,7 +136,21 @@ def liquid_symbols_binance():
     tick = get_json(f"{BINANCE}/api/v3/ticker/24hr")
     rows = [(x["symbol"], float(x.get("quoteVolume", 0) or 0)) for x in tick if x["symbol"] in ok]
     rows.sort(key=lambda r: -r[1])
-    return [dict(symbol=s, base=ok[s], qv=q) for s, q in rows[:TOP_N]]
+    excl, src = non_crypto_exclusion()
+    raw_top = [s for s, _q in rows[:TOP_N]]
+    kept = [(s, q) for s, q in rows if s not in excl]
+    removed_all = [s for s, _q in rows if s in excl]
+    removed_top = [s for s in raw_top if s in excl]
+    out = [dict(symbol=s, base=ok[s], qv=q) for s, q in kept[:TOP_N]]
+    LAST_FILTER.update(source=src, removed_all=len(removed_all), removed_top=len(removed_top),
+                       removed_top_syms=removed_top, returned=len(out),
+                       leak=[d["symbol"] for d in out if d["symbol"] in excl])
+    print(f"Kripto dışı parite filtresi: kaynak = {src} · hariç listesi {len(excl)} sembol · "
+          f"listeden çıkarılan {len(removed_all)} (filtresiz ilk {TOP_N} içinde {len(removed_top)})")
+    if removed_top:
+        print("  Çıkarılanlar: " + ", ".join(removed_top))
+    print(f"  Gerçek kripto parite: {len(out)}" + ("" if len(out) >= TOP_N else f" (UYARI: {TOP_N} altında)"))
+    return out
 
 
 def liquid_symbols_mexc():
@@ -153,6 +168,64 @@ def liquid_symbols_mexc():
         rows.append((sym, float(x.get("amount24", 0) or 0), base))
     rows.sort(key=lambda r: -r[1])
     return [dict(symbol=s, base=b, qv=q) for s, q, b in rows[:TOP_N]]
+
+
+# ------------------------------------------------------------------ yalnızca gerçek kripto
+# Binance ürün etiketleri: bStocks = tokenize hisse, stablecoin = stabil varlık, tCommodities = altın vb.
+PRODUCTS_URL = "https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=true"
+NON_CRYPTO_TAGS = {"bStocks", "stablecoin", "tCommodities"}
+WRAPPED_PEGS = {"WBETHUSDT", "WBTCUSDT", "BETHUSDT", "BNSOLUSDT", "STETHUSDT"}
+
+# Yedek liste: 18.12.2026 canlı get-products yanıtından (GitHub Actions'ta www.binance.com 451 dönerse kullanılır)
+FALLBACK_BSTOCKS = {
+    "AAOIBUSDT", "AAPLBUSDT", "ADBEBUSDT", "AGPUBUSDT", "ALABBUSDT", "AMATBUSDT", "AMCBUSDT", "AMDBUSDT",
+    "AMZNBUSDT", "ANTBUSDT", "APPBUSDT", "ARMBUSDT", "ARTYBUSDT", "ASMLBUSDT", "ASTSBUSDT", "AVGOBUSDT",
+    "AXTIBUSDT", "BABABUSDT", "BBBUSDT", "BEBUSDT", "BMNRBUSDT", "BNCBUSDT", "BOTBUSDT", "BRKBBUSDT",
+    "BSPBUSDT", "BYDBUSDT", "CBRSBUSDT", "COHRBUSDT", "COINBUSDT", "COSTBUSDT", "CRCLBUSDT", "CRDOBUSDT",
+    "CRMBUSDT", "CRWDBUSDT", "CRWVBUSDT", "CYPHBUSDT", "DELLBUSDT", "DJTBUSDT", "DRAMBUSDT", "EWJBUSDT",
+    "EWTBUSDT", "EWYBUSDT", "EWZBUSDT", "EWZSBUSDT", "FLNCBUSDT", "FRHCBUSDT", "FWDIBUSDT", "GEVBUSDT",
+    "GIGADEVBUSDT", "GLWBUSDT", "GMEBUSDT", "GOOGLBUSDT", "GPROBUSDT", "GSBUSDT", "HIMSBUSDT", "HOODBUSDT",
+    "HPEBUSDT", "IBITBUSDT", "IBMBUSDT", "IGVBUSDT", "INTCBUSDT", "INTWBUSDT", "IRENBUSDT", "IWMBUSDT",
+    "JPMBUSDT", "KORUBUSDT", "KSTRBUSDT", "LITEBUSDT", "LLYBUSDT", "MDBBUSDT", "MELIBUSDT", "METABUSDT",
+    "MINIMAXBUSDT", "MRNABUSDT", "MRVLBUSDT", "MSFTBUSDT", "MSTRBUSDT", "MUBUSDT", "MUUBUSDT", "MVLLBUSDT",
+    "NBISBUSDT", "NFLXBUSDT", "NOKBUSDT", "NUBUSDT", "NVDABUSDT", "ORCLBUSDT", "PDDBUSDT", "PENGBUSDT",
+    "PLTRBUSDT", "POPMARTBUSDT", "PYPLBUSDT", "QCOMBUSDT", "QNTBUSDT", "QQQBUSDT", "RDDTBUSDT", "RKLBBUSDT",
+    "SECZBUSDT", "SHAZBUSDT", "SKDDBUSDT", "SKHYBUSDT", "SKUUBUSDT", "SMCIBUSDT", "SMHBUSDT", "SNDKBUSDT",
+    "SNXXBUSDT", "SOXLBUSDT", "SOXSBUSDT", "SOXXBUSDT", "SPCXBUSDT", "SPYBUSDT", "SQQQBUSDT", "STXBUSDT",
+    "TENCENTBUSDT", "TMFBUSDT", "TQQQBUSDT", "TSLABUSDT", "TSMBUSDT", "TTWOBUSDT", "USARBUSDT", "USDEBUSDT",
+    "UVXYBUSDT", "VSTBUSDT", "WDCBUSDT", "WENBUSDT", "XIAOMIBUSDT", "ZHIPUBUSDT", "ZHONGJIBUSDT", "ZMBUSDT",
+}
+FALLBACK_STABLES = {
+    "BFUSDUSDT", "EURIUSDT", "FDUSDUSDT", "KGSTUSDT", "RLUSDUSDT", "RWUSDUSDT", "TUSDUSDT", "USD1USDT",
+    "USDCUSDT", "USDEUSDT", "USDSUSDT", "UUSDT", "XUSDUSDT",
+}
+FALLBACK_COMMODITIES = {"PAXGUSDT", "XAUTUSDT"}
+FALLBACK_NON_CRYPTO = FALLBACK_BSTOCKS | FALLBACK_STABLES | FALLBACK_COMMODITIES | WRAPPED_PEGS
+
+
+def fetch_live_non_crypto(timeout=8):
+    """Canlı Binance ürün etiketlerinden kripto dışı USDT pariteleri. Hata/451 olursa None döner."""
+    try:
+        r = S.get(PRODUCTS_URL, timeout=timeout)
+        if r.status_code != 200:
+            return None, f"HTTP {r.status_code}"
+        data = r.json().get("data") or []
+        if not data:
+            return None, "boş yanıt"
+        live = {p["s"] for p in data if p.get("q") == "USDT" and set(p.get("tags") or []) & NON_CRYPTO_TAGS}
+        if not any("bStocks" in (p.get("tags") or []) for p in data):
+            return None, "bStocks etiketi yok"
+        return live | WRAPPED_PEGS, "ok"
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def non_crypto_exclusion():
+    """Her zaman yedek liste; canlı etiketler alınabilirse onunla birleştirilir."""
+    live, why = fetch_live_non_crypto()
+    if live is None:
+        return set(FALLBACK_NON_CRYPTO), f"yalnızca yedek liste (canlı etiket alınamadı: {why})"
+    return set(FALLBACK_NON_CRYPTO) | live, "canlı Binance etiketleri + yedek liste"
 
 
 # ------------------------------------------------------------------ mumlar
