@@ -36,6 +36,7 @@ RECENT_BARS = int(os.environ.get("RECENT_BARS", "2"))
 STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "state.json"))
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "791896536")
 WORKERS = int(os.environ.get("WORKERS", "24"))
+MIN_SCORE = int(os.environ.get("MIN_SCORE", "80"))  # bu puanın altındaki sinyaller Telegram'a gönderilmez
 BARS = 1500
 
 BINANCE = "https://data-api.binance.vision"
@@ -404,7 +405,15 @@ def run(dry=False):
     for sym, sig, _kl in found:
         key = f"{EXCHANGE}:{sym['symbol']}|{sig['time']}|{sig['side']}"
         durum = "yeni" if any(k == key for k, _, _ in new) else "daha önce gönderildi"
+        if sig["score"] < MIN_SCORE:
+            durum = f"min puan filtresi (<{MIN_SCORE}), gönderilmez"
         print(f"  - {sym['symbol']} {sig['side']} {trt(sig['time']).strftime('%d.%m %H:%M')} TSİ puan {sig['score']} ({durum})")
+
+    low = [x for x in new if x[2]["score"] < MIN_SCORE]
+    new = [x for x in new if x[2]["score"] >= MIN_SCORE]
+    for _k, sym, sig in low:
+        print(f"  atlandı: {sym['symbol']} {sig['side']} puan {sig['score']} · min puan filtresi (<{MIN_SCORE})")
+    print(f"Min puan filtresi: {MIN_SCORE} ve üzeri · filtre nedeniyle atlanan: {len(low)} · gönderilecek: {len(new)}")
 
     sent_ok = 0
     for key, sym, sig in new:

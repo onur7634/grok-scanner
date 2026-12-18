@@ -43,6 +43,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           EXCHANGE: binance
           TOP_N: '200'
+          MIN_SCORE: '80'
         run: python scanner.py --once
 
       - name: Durumu kaydet
