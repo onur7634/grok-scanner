@@ -18,6 +18,8 @@ Ortam değişkenleri:
   MIN_VOL_MULT=1.5        (sinyal mumu hacmi >= 1.5 x son 20 mum hacim ortalaması, sinyal mumu dahil)
   MIN_ATR_PCT=0.6         (sinyal ATR / giriş fiyatı x 100 >= %0.6)
   LIVE_GUARD=1            (göndermeden hemen önce: sinyalden sonra STOP veya TP1 vurulduysa gönderilmez)
+  MAX_SL_PROGRESS=0.5     (göndermeden hemen önce: güncel fiyat girişten stopa giden yolun %50 veya fazlasını
+                           kat ettiyse gönderilmez; 0 = kapalı)
 """
 import argparse
 import datetime as dt
@@ -45,6 +47,7 @@ MIN_SCORE = int(os.environ.get("MIN_SCORE", "80"))  # bu puanın altındaki siny
 MIN_VOL_MULT = float(os.environ.get("MIN_VOL_MULT", "1.5"))  # sinyal mumu hacmi / 20 mum ort. (sinyal mumu dahil)
 MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.6"))  # ATR / giriş * 100
 LIVE_GUARD = os.environ.get("LIVE_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+MAX_SL_PROGRESS = float(os.environ.get("MAX_SL_PROGRESS", "0.5"))  # güncel fiyat girişten stopa giden yolun bu oranına ulaştıysa gönderilmez (0 = kapalı)
 VOL_LEN = 20
 BARS = 1500
 
@@ -380,6 +383,16 @@ def live_check(sym_info, sig, now_ms=None):
         out.update(ok=False, reason="canlı koruma: STOP zaten vuruldu")
     elif hit_tp:
         out.update(ok=False, reason="canlı koruma: TP1 zaten vuruldu")
+    else:
+        # güncel fiyat (yalnızca live_price) girişten stopa giden yolun ne kadarını kat etti?
+        entry = float(sig["entry"])
+        dist = (entry - sl) if long_ else (sl - entry)
+        if dist > 0:
+            sl_prog = ((entry - live) / dist) if long_ else ((live - entry) / dist)
+            out["sl_prog"] = sl_prog
+            if MAX_SL_PROGRESS > 0 and sl_prog >= MAX_SL_PROGRESS:
+                pct = int(math.floor(sl_prog * 100 + 0.5))
+                out.update(ok=False, reason=f"canlı koruma: stopa çok yakın (%{pct})")
     return out
 
 
@@ -638,7 +651,7 @@ def run(dry=False):
     # --- canlı fiyat ve tazelik koruması: göndermeden hemen önce
     live_by_key = {}
     guarded = []
-    live_skip = {"stop": 0, "tp1": 0, "veri": 0}
+    live_skip = {"stop": 0, "tp1": 0, "yakin": 0, "veri": 0}
     for key, sym, sig in passed:
         lv = live_check(sym, sig)
         live_by_key[key] = lv
@@ -648,12 +661,15 @@ def run(dry=False):
                 live_skip["stop"] += 1
             elif "TP1" in lv["reason"]:
                 live_skip["tp1"] += 1
+            elif "yakın" in lv["reason"]:
+                live_skip["yakin"] += 1
             else:
                 live_skip["veri"] += 1
             print(f"  atlandı: {sym['symbol']} {sig['side']} · {lv['reason']} · güncel fiyat {lp} · kapanıştan beri {lv['delay_min']} dk")
             continue
         guarded.append((key, sym, sig))
     print(f"Canlı koruma: {'açık' if LIVE_GUARD else 'kapalı'} · STOP vurulmuş: {live_skip['stop']} · TP1 vurulmuş: {live_skip['tp1']}"
+          f" · stopa çok yakın (>= %{int(round(MAX_SL_PROGRESS * 100))}): {live_skip['yakin']}"
           f" · veri alınamayan: {live_skip['veri']} · gönderilecek: {len(guarded)}")
     new = guarded
 

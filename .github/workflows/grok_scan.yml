@@ -47,6 +47,7 @@ jobs:
           MIN_VOL_MULT: '1.5'
           MIN_ATR_PCT: '0.6'
           LIVE_GUARD: '1'
+          MAX_SL_PROGRESS: '0.5'
         run: python scanner.py --once
 
       - name: Durumu kaydet
